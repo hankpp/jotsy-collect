@@ -484,6 +484,8 @@ struct App {
     notice_rev: u64,
     notice_err: bool,
     last_load: Instant,
+    /// poll 时探测一次的本机端点状态，UI 渲染直接读（不在渲染路径里做 TCP connect）
+    endpoint_alive: bool,
     flushing: bool,
     flush_rx: Option<Receiver<Result<String, String>>>,
 }
@@ -517,6 +519,7 @@ impl App {
             notice_rev: NOTICE_REV.load(Ordering::Relaxed),
             notice_err: false,
             last_load: Instant::now(),
+            endpoint_alive: false,
             flushing: false,
             flush_rx: None,
         }
@@ -532,6 +535,10 @@ impl App {
     fn poll(&mut self) {
         self.items = store::read_inbox();
         self.conn = store::resolve_conn(&self.cfg).map(|(u, _)| u);
+        self.endpoint_alive = match &self.conn {
+            Ok(u) => endpoint_open(u),
+            Err(_) => false,
+        };
         let rev = NOTICE_REV.load(Ordering::Relaxed);
         if rev != self.notice_rev {
             self.notice_rev = rev;
@@ -618,7 +625,7 @@ impl App {
                 store::log_line("jotsy 设置已保存");
                 match self.conn.clone() {
                     Ok(u) => {
-                        let awake = endpoint_open(&u);
+                        let awake = endpoint_open(&u); // 保存设置时即时探测，低频无妨
                         if awake {
                             self.toast(format!("jotsy 设置已保存：已连上 {u}"), false);
                         } else {
@@ -719,7 +726,7 @@ impl App {
                 ui.add_space(4.0);
                 match store::jotsy_conn(&self.ed_prefs) {
                     Ok((u, _)) => {
-                        if endpoint_open(&u) {
+                        if endpoint_open(&u) { // 打开设置窗口时即时探测，低频无妨
                             ui.label(egui::RichText::new(format!("jotsy 正在运行，已连上：{u}")).color(ACCENT_DARK).size(12.0));
                         } else {
                             ui.label(egui::RichText::new("已找到 jotsy 的写入配置，但 jotsy 现在没运行").color(WARN).size(12.0));
@@ -791,11 +798,11 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if self.last_load.elapsed() >= Duration::from_millis(300) {
+        if self.last_load.elapsed() >= Duration::from_millis(500) {
             self.last_load = Instant::now();
             self.poll();
         }
-        ui.ctx().request_repaint_after(Duration::from_millis(250));
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
         let ctx = ui.ctx().clone();
         if self.recording_hk {
             self.handle_hotkey_record(&ctx);
@@ -1017,7 +1024,7 @@ impl eframe::App for App {
                         ui.separator();
                         ui.horizontal(|ui| {
                             match &self.conn {
-                                Ok(u) if endpoint_open(u) => {
+                                Ok(_) if self.endpoint_alive => {
                                     ui.label(egui::RichText::new("jotsy：已连上").color(ACCENT_DARK).size(12.5));
                                 }
                                 Ok(_) => {

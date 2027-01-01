@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Config {
@@ -85,8 +87,32 @@ fn prefs_file(custom: &str) -> PathBuf {
 
 /// 从 jotsy 的配置文件里读 MCP 端口与令牌，拼成 (url, token)。
 /// 换电脑只要装了 jotsy 并在 jotsy 里开启 MCP 服务就能自动连上，不依赖 WorkBuddy。
+/// jotsy 配置缓存：GUI 每 300ms 轮询连接状态，不做缓存会反复读+解析整个 shared_preferences.json。
+static JOTSY_CACHE: Mutex<Option<(SystemTime, PathBuf, Result<(String, String), String>)>> = Mutex::new(None);
+
 pub fn jotsy_conn(custom_prefs: &str) -> Result<(String, String), String> {
     let p = prefs_file(custom_prefs);
+    // 快路径：文件 mtime 和查询参数都没变，直接用缓存结果
+    if let Ok(m) = fs::metadata(&p) {
+        if let Ok(mtime) = m.modified() {
+            if let Ok(g) = JOTSY_CACHE.lock() {
+                if let Some((t, key, r)) = g.as_ref() {
+                    if *t == mtime && *key == p {
+                        return r.clone();
+                    }
+                }
+            }
+            let r = jotsy_conn_uncached(&p);
+            if let Ok(mut g) = JOTSY_CACHE.lock() {
+                *g = Some((mtime, p.clone(), r.clone()));
+            }
+            return r;
+        }
+    }
+    jotsy_conn_uncached(&p)
+}
+
+fn jotsy_conn_uncached(p: &PathBuf) -> Result<(String, String), String> {
     let raw = fs::read_to_string(&p).map_err(|_| {
         format!(
             "没找到 jotsy 的配置：{}（请确认已安装并打开过 jotsy；或在「jotsy 设置 → 高级」里指定配置文件位置）",
@@ -198,8 +224,29 @@ pub fn config_path() -> PathBuf {
 
 /// 读 config；没有就生成一份默认的。首次运行只会从 jotsy 自己的配置里找连接信息，
 /// 不依赖 WorkBuddy 或其他 AI 工具；找不到也不报错退出，界面里提示去「jotsy 设置」选程序。
+/// config 缓存：(文件 mtime, 上次解析结果)。热键线程每 120ms 轮询一次配置，
+/// 有这个快路径后空闲开销从「读文件 + JSON 解析」降为一次 metadata 查询。
+static CFG_CACHE: Mutex<Option<(SystemTime, Config)>> = Mutex::new(None);
+
 pub fn load_config() -> Result<Config, String> {
     let p = config_path();
+    if let Ok(m) = fs::metadata(&p) {
+        let mtime = m.modified().map_err(|e| e.to_string())?;
+        if let Ok(g) = CFG_CACHE.lock() {
+            if let Some((t, c)) = g.as_ref() {
+                if *t == mtime {
+                    return Ok(c.clone());
+                }
+            }
+        }
+        let s = fs::read_to_string(&p).map_err(|e| e.to_string())?;
+        let cfg = serde_json::from_str::<Config>(&s).map_err(|e| format!("{} 解析失败: {e}", p.display()))?;
+        if let Ok(mut g) = CFG_CACHE.lock() {
+            *g = Some((mtime, cfg.clone()));
+        }
+        return Ok(cfg);
+    }
+    // 文件不存在：走旧兜底（迁移旧数据 / 生成默认配置）
     if let Ok(s) = fs::read_to_string(&p) {
         return serde_json::from_str::<Config>(&s).map_err(|e| format!("{} 解析失败: {e}", p.display()));
     }
@@ -226,6 +273,14 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
     let tmp = p.with_extension("json.tmp");
     fs::write(&tmp, serde_json::to_string_pretty(cfg).unwrap()).map_err(|e| format!("写配置失败: {e}"))?;
     fs::rename(&tmp, &p).map_err(|e| format!("写配置失败: {e}"))?;
+    // 写完立刻用新值刷新缓存（避免极端情况下 mtime 未变读到旧值）
+    if let Ok(m) = fs::metadata(&p) {
+        if let Ok(mtime) = m.modified() {
+            if let Ok(mut g) = CFG_CACHE.lock() {
+                *g = Some((mtime, cfg.clone()));
+            }
+        }
+    }
     Ok(())
 }
 

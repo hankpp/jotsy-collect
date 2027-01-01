@@ -6,12 +6,24 @@ edition = "2021"
 [dependencies]
 arboard = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-eframe = "0.38.1"
+# 关键瘦身点：default 绑 wgpu+naga（体积大头）。改用 OpenGL 的 glow 后端，
+# 保留系统字体加载（中文显示）、剪贴板、无障碍；去掉 wayland/x11（Linux 用不到）
+eframe = { version = "0.38.1", default-features = false, features = [
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "system_fonts",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", features = ["json"] }
 winapi = { version = "0.3", features = ["winuser", "windef", "wincon", "commdlg"] }
 
 [profile.release]
-opt-level = "s"
+# 体积三件套：最小化优化 + 全量 LTO + 单编译单元
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
 strip = true
+panic = "abort"

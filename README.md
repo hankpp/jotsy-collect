@@ -2,7 +2,7 @@
 
 一款绿色便携的 Windows 桌面小工具：随手把信息收集起来，到点自动批量写进 [jotsy](https://github.com/CikeSeven/Jotsy)（本地日记应用）。
 
-单文件 exe（约 13.9 MB，Rust 编译，静态链接 CRT，无需安装运行库），双击即用；数据全部落在 exe 同级的 `jotsy-collect-data\` 文件夹，拷走 exe + 数据文件夹即可换机。
+单文件 exe（约 5.7 MB，Rust 编译，静态链接 CRT，无需安装运行库），双击即用；数据全部落在 exe 同级的 `jotsy-collect-data\` 文件夹，拷走 exe + 数据文件夹即可换机。
 
 ## 功能
 
