@@ -717,30 +717,39 @@ impl App {
     }
 
     /// 放大编辑窗口：内容长的时候拖出来一个独立大窗口改，改的就是上方输入框那一份
-    fn zoom_window(&mut self, ctx: &egui::Context) {
-        if !self.zoom {
+    /// 开关右侧「文本编辑」面板；面板占宽后原生窗口要同步加宽/收窄，否则会挤压主界面
+    fn set_zoom(&mut self, ctx: &egui::Context, on: bool) {
+        if self.zoom == on {
             return;
         }
-        let mut open = self.zoom;
+        self.zoom = on;
+        let size = if on {
+            egui::vec2(1060.0, 740.0)
+        } else {
+            egui::vec2(600.0, 740.0)
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+    }
+
+    /// 右侧「文本编辑」面板：大文本框 + 可滚动，返回 true 表示用户点了「完成」要收起
+    fn zoom_panel(&mut self, ui: &mut egui::Ui) -> bool {
+        if !self.zoom {
+            return false;
+        }
         let mut done = false;
-        egui::Window::new("放大编辑")
-            .open(&mut open)
-            .collapsible(false)
+        egui::Panel::right("zoom_edit")
             .resizable(true)
-            .default_size(egui::vec2(560.0, 420.0))
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                egui::TextEdit::multiline(&mut self.text)
-                    .hint_text("把想记的东西粘贴或写在这里…")
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(16)
-                    .show(ui);
-                ui.add_space(6.0);
+            .default_size(440.0)
+            .min_size(300.0)
+            .max_size(900.0)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(10)))
+            .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("这里改的就是上方输入框的内容，关掉窗口回主界面继续操作")
-                            .color(MUTED)
-                            .size(11.5),
+                        egui::RichText::new("文本编辑")
+                            .strong()
+                            .size(14.0)
+                            .color(egui::Color32::from_rgb(0x1f, 0x23, 0x28)),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("完成").clicked() {
@@ -748,8 +757,20 @@ impl App {
                         }
                     });
                 });
+                ui.add_space(4.0);
+                // 包在 ScrollArea 里：超长文本也能滚，不会撑破面板
+                egui::ScrollArea::vertical()
+                    .id_salt("zoom_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::TextEdit::multiline(&mut self.text)
+                            .hint_text("把想记的东西粘贴或写在这里…")
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(20)
+                            .show(ui);
+                    });
             });
-        self.zoom = open && !done;
+        done
     }
 
     /// 正在录制快捷键：接住下一个带 Ctrl/Alt/Shift 的组合键；Esc 取消
@@ -919,7 +940,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         if !self.recording_hk && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.zoom {
-                self.zoom = false;
+                self.set_zoom(&ctx, false);
             } else if self.edit_src.is_some() {
                 self.cancel_edit();
             }
@@ -928,7 +949,10 @@ impl eframe::App for App {
             self.handle_hotkey_record(&ctx);
         }
 
+        let mut close_zoom = false;
         egui::CentralPanel::default().show(ui, |ui| {
+            // 放大编辑：右侧面板（窗口已同步加宽），点了完成要收起并还原宽度
+            close_zoom = self.zoom_panel(ui);
             // ── 顶部标题 ──
                 ui.horizontal(|ui| {
                     ui.heading(egui::RichText::new("jotsy 随手收集").color(egui::Color32::from_rgb(0x1f, 0x23, 0x28)));
@@ -994,18 +1018,7 @@ impl eframe::App for App {
                                 }
                             });
                         ui.horizontal(|ui| {
-                            if editing {
-                                let hm = self
-                                    .edit_src
-                                    .as_ref()
-                                    .and_then(|(t, _)| t.get(11..16).map(|s| s.to_string()))
-                                    .unwrap_or_default();
-                                ui.label(
-                                    egui::RichText::new(format!("正在修改 {hm} 这条（没改就取消，放回原位）"))
-                                        .color(WARN)
-                                        .size(11.5),
-                                );
-                            } else {
+                            if !editing {
                                 ui.label(egui::RichText::new("原文照存，不加标题和标签").color(MUTED).size(11.5));
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1063,7 +1076,7 @@ impl eframe::App for App {
                         });
                     });
                 if open_zoom {
-                    self.zoom = true;
+                    self.set_zoom(ui.ctx(), true);
                 }
                 if add_now {
                     self.start_add();
@@ -1272,8 +1285,11 @@ impl eframe::App for App {
                 });
         });
 
+        // 放大编辑面板收起时把原生窗口还原宽度
+        if close_zoom {
+            self.set_zoom(&ctx, false);
+        }
         self.conn_window(&ctx);
-        self.zoom_window(&ctx);
     }
 }
 
