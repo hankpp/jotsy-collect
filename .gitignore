@@ -1,0 +1,15 @@
+# 便携数据目录（含个人日记内容与令牌，不上传）
+jotsy-collect-data/
+
+# Rust 构建产物
+jotsy-collect/target/
+
+# 临时文件
+_shot_*
+_t_*
+*.log
+Thumbs.db
+
+# 不上传开发过程文档
+方案与准备清单.md
+task-info.md

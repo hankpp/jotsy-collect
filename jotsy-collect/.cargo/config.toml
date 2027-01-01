@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-msvc]
+# 静态链接 C 运行库：编出来的 exe 不依赖 VCRUNTIME140.dll，拷到别的 Windows 也能直接跑
+rustflags = ["-C", "target-feature=+crt-static"]
