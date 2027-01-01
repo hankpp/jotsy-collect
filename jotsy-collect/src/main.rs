@@ -501,6 +501,8 @@ struct App {
     /// 正在编辑的条目下标（列表里的修改功能）
     edit_idx: Option<usize>,
     edit_buf: String,
+    /// 上一帧各行的屏幕矩形，用于判断鼠标是否悬停在条目上（按钮只悬停时显示）
+    row_rects: Vec<(usize, egui::Rect)>,
     notice: String,
     notice_rev: u64,
     notice_err: bool,
@@ -534,6 +536,7 @@ impl App {
             recording_hk: false,
             edit_idx: None,
             edit_buf: String::new(),
+            row_rects: Vec::new(),
             show_conn: false,
             cfg,
             items: store::read_inbox(),
@@ -905,6 +908,7 @@ impl eframe::App for App {
                 let mut del_idx: Option<usize> = None;
                 let mut save_idx: Option<usize> = None;
                 let mut cancel_edit = false;
+                let mut row_rects_next: Vec<(usize, egui::Rect)> = Vec::new();
                 // 列表卡片吃掉剩下的高度，底部留出「推送时间 + 连接状态」卡片和状态条
                 let list_h = (ui.available_height() - 268.0).max(120.0);
                 egui::Frame::group(ui.style())
@@ -942,6 +946,8 @@ impl eframe::App for App {
                                 ui.add_space(24.0);
                             }
                             let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+                            let pointer = ui.input(|i| i.pointer.hover_pos());
+                            let prev_rects = self.row_rects.clone();
                             for (idx, it) in self.items.iter().enumerate().rev() {
                                 if idx != self.items.len() - 1 {
                                     ui.separator();
@@ -973,7 +979,14 @@ impl eframe::App for App {
                                                 .show(ui);
                                         });
                                 } else {
-                                    ui.horizontal(|ui| {
+                                    // 按钮只在鼠标悬停本条时显示；右侧固定预留按钮区宽度，正文布局稳定不跳动
+                                    let hovered = prev_rects
+                                        .iter()
+                                        .find(|(i, _)| *i == idx)
+                                        .zip(pointer)
+                                        .map(|((_, r), p)| r.contains(p))
+                                        .unwrap_or(false);
+                                    let row = ui.horizontal(|ui| {
                                         // 时间
                                         ui.vertical(|ui| {
                                             ui.add_space(1.0);
@@ -984,38 +997,46 @@ impl eframe::App for App {
                                             ui.label(egui::RichText::new(day).color(color).size(11.0).strong());
                                         });
                                         ui.add_space(2.0);
-                                        // 正文就是 collect 到的纯文本，不显示标题
+                                        // 正文就是 collect 到的纯文本，不显示标题；占满除按钮区外的宽度
                                         ui.vertical(|ui| {
+                                            ui.set_min_width(ui.available_width() - 92.0);
                                             let preview = preview_text(&it.text, 120);
                                             ui.label(egui::RichText::new(preview).size(13.0));
                                         });
-                                        // 修改 / 删除（先留出滚动条宽度，避免 × 被遮）
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                                            ui.add_space(10.0);
-                                            let b = egui::Button::new(egui::RichText::new("×").size(16.0))
-                                                .fill(egui::Color32::TRANSPARENT)
-                                                .stroke(egui::Stroke::NONE)
-                                                .frame(false);
-                                            if ui.add(b).on_hover_text("删除这条").clicked() {
-                                                del_idx = Some(idx);
-                                            }
-                                            if ui
-                                                .small_button(egui::RichText::new("修改").color(ACCENT_DARK))
-                                                .on_hover_text("修改这条内容")
-                                                .clicked()
-                                            {
-                                                if self.edit_idx.is_some() {
-                                                    // 已经在编辑别的一条：先放下那份（不丢字，保存前还在缓冲里会提示）
+                                        // 右侧固定 92px 区域：悬停时放「修改」「×」，平时留空；宽度恒定所以正文不跳动
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(92.0, 26.0),
+                                            egui::Layout::right_to_left(egui::Align::TOP),
+                                            |ui| {
+                                                ui.add_space(8.0); // 避开滚动条
+                                                if hovered {
+                                                let del_b = egui::Button::new(egui::RichText::new("×").color(WARN).strong())
+                                                    .fill(egui::Color32::TRANSPARENT)
+                                                    .stroke(egui::Stroke::NONE)
+                                                    .frame(false);
+                                                if ui.add(del_b).on_hover_text("删除这条").clicked() {
+                                                    del_idx = Some(idx);
                                                 }
-                                                self.edit_idx = Some(idx);
-                                                self.edit_buf = it.text.clone();
+                                                let edit_b = egui::Button::new(
+                                                    egui::RichText::new("修改").color(ACCENT_DARK).size(11.5),
+                                                )
+                                                .fill(egui::Color32::from_rgb(0xe9, 0xf1, 0xee))
+                                                .corner_radius(egui::CornerRadius::same(8));
+                                                if ui.add(edit_b).on_hover_text("修改这条内容").clicked() {
+                                                    self.edit_idx = Some(idx);
+                                                    self.edit_buf = it.text.clone();
+                                                }
                                             }
-                                        });
+                                            ui.add_space(84.0); // 非 hover 时把固定宽占满，保持布局稳定
+                                            },
+                                    );
                                     });
+                                    row_rects_next.push((idx, row.response.rect));
                                 }
                             }
                         });
                     });
+                self.row_rects = std::mem::take(&mut row_rects_next);
                 if let Some(idx) = del_idx {
                     if Some(idx) == self.edit_idx {
                         self.edit_idx = None;
