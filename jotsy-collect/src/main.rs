@@ -342,33 +342,47 @@ fn clip_text(cfg: &Config, s: &str) -> String {
     }
 }
 
-fn delete_item(idx: usize) -> Result<(), String> {
+/// 按「收集时间 + 原文」定位一条待推（序号会随热键新增/删除漂移，用内容定位更稳）。
+fn find_item_pos(items: &[Item], ts: &str, text: &str) -> Option<usize> {
+    items.iter().position(|i| i.ts == ts && i.text == text)
+}
+
+/// 删除指定的一条待推。
+fn remove_item_by(ts: &str, text: &str) -> Result<(), String> {
     let _g = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut items = store::read_inbox();
-    if idx >= items.len() {
-        return Err("这条已经不在了".into());
-    }
-    items.remove(idx);
+    let pos = find_item_pos(&items, ts, text).ok_or("这条已经不在了")?;
+    items.remove(pos);
     store::write_inbox(&items);
     Ok(())
 }
 
-/// 修改某条待推内容（只改正文，时间与日期保持收集时的原值）。
-fn update_item(idx: usize, text: &str) -> Result<(), String> {
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        return Err("内容不能为空".into());
-    }
+/// 保存对某条收集的修改：
+/// - 内容变了 → 按当前时间重写这条，并排到最新位置（列表最上面）
+/// - 内容没变 → 什么都不动，等于放回原位
+/// 返回：Ok(true) 修改了，Ok(false) 没变。
+fn commit_edit(ts: &str, orig: &str, new_raw: &str) -> Result<bool, String> {
     let _g = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cfg = store::load_config()?;
-    let text = clip_text(&cfg, &text);
-    let mut items = store::read_inbox();
-    if idx >= items.len() {
-        return Err("这条已经不在了".into());
+    let new_text = clip_text(&cfg, new_raw.trim());
+    if new_text.trim().is_empty() {
+        return Err("内容不能为空".into());
     }
-    items[idx].text = text;
+    let mut items = store::read_inbox();
+    let pos = find_item_pos(&items, ts, orig).ok_or("这条已经不在了")?;
+    if items[pos].text == new_text {
+        return Ok(false);
+    }
+    let now = chrono::Local::now();
+    let it = Item {
+        ts: now.format("%Y-%m-%d %H:%M").to_string(),
+        date: now.format("%Y-%m-%d").to_string(),
+        text: new_text,
+    };
+    items.remove(pos);
+    items.push(it);
     store::write_inbox(&items);
-    Ok(())
+    Ok(true)
 }
 
 fn save_flush_time(t: &str) -> Result<Config, String> {
@@ -498,11 +512,10 @@ struct App {
     ed_token: String,
     show_adv: bool,
     recording_hk: bool,
-    /// 正在编辑的条目下标（列表里的修改功能）
-    edit_idx: Option<usize>,
-    edit_buf: String,
-    /// 上一帧各行的屏幕矩形，用于判断鼠标是否悬停在条目上（按钮只悬停时显示）
-    row_rects: Vec<(usize, egui::Rect)>,
+    /// 双击条目后进入的编辑态：(收集时间 ts, 原文)。内容搬回上方输入框里改，保存时按 ts+原文找回这条
+    edit_src: Option<(String, String)>,
+    /// 放大编辑窗口是否打开
+    zoom: bool,
     notice: String,
     notice_rev: u64,
     notice_err: bool,
@@ -534,9 +547,8 @@ impl App {
             ed_token: cfg.token.clone(),
             show_adv: false,
             recording_hk: false,
-            edit_idx: None,
-            edit_buf: String::new(),
-            row_rects: Vec::new(),
+            edit_src: None,
+            zoom: false,
             show_conn: false,
             cfg,
             items: store::read_inbox(),
@@ -663,6 +675,81 @@ impl App {
             }
             Err(e) => self.toast(e, true),
         }
+    }
+
+    /// 保存上方输入框里正在修改的条目：改了就按最新时间重新排入，没改放回原位
+    fn commit_edit(&mut self) {
+        let Some((ts, orig)) = self.edit_src.clone() else { return };
+        match commit_edit(&ts, &orig, &self.text.clone()) {
+            Ok(true) => {
+                self.edit_src = None;
+                self.text.clear();
+                self.items = store::read_inbox();
+                self.toast("已修改，按最新时间重新排入待推", false);
+            }
+            Ok(false) => {
+                self.edit_src = None;
+                self.text.clear();
+                self.toast("内容没变，已放回原位", false);
+            }
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    /// 在编辑态里删除这条
+    fn delete_edit(&mut self) {
+        let Some((ts, orig)) = self.edit_src.clone() else { return };
+        match remove_item_by(&ts, &orig) {
+            Ok(()) => {
+                self.edit_src = None;
+                self.text.clear();
+                self.items = store::read_inbox();
+                self.toast("已删除这条", false);
+            }
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    /// 取消编辑：清空输入框，条目原位不动
+    fn cancel_edit(&mut self) {
+        self.edit_src = None;
+        self.text.clear();
+    }
+
+    /// 放大编辑窗口：内容长的时候拖出来一个独立大窗口改，改的就是上方输入框那一份
+    fn zoom_window(&mut self, ctx: &egui::Context) {
+        if !self.zoom {
+            return;
+        }
+        let mut open = self.zoom;
+        let mut done = false;
+        egui::Window::new("放大编辑")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(egui::vec2(560.0, 420.0))
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                egui::TextEdit::multiline(&mut self.text)
+                    .hint_text("把想记的东西粘贴或写在这里…")
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(16)
+                    .show(ui);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("这里改的就是上方输入框的内容，关掉窗口回主界面继续操作")
+                            .color(MUTED)
+                            .size(11.5),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("完成").clicked() {
+                            done = true;
+                        }
+                    });
+                });
+            });
+        self.zoom = open && !done;
     }
 
     /// 正在录制快捷键：接住下一个带 Ctrl/Alt/Shift 的组合键；Esc 取消
@@ -830,11 +917,12 @@ impl eframe::App for App {
         }
         ui.ctx().request_repaint_after(Duration::from_millis(500));
         let ctx = ui.ctx().clone();
-        if self.edit_idx.is_some()
-            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-            && !self.recording_hk
-        {
-            self.edit_idx = None;
+        if !self.recording_hk && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.zoom {
+                self.zoom = false;
+            } else if self.edit_src.is_some() {
+                self.cancel_edit();
+            }
         }
         if self.recording_hk {
             self.handle_hotkey_record(&ctx);
@@ -862,11 +950,20 @@ impl eframe::App for App {
                 );
                 ui.add_space(6.0);
 
-                // ── 添加框 ──
+                // ── 添加框（双击下方条目后，这里变成这条的编辑框）──
+                let editing = self.edit_src.is_some();
                 let mut add_now = false;
+                let mut save_edit = false;
+                let mut del_edit = false;
+                let mut cancel_edit = false;
+                let mut open_zoom = false;
                 egui::Frame::group(ui.style())
                     .fill(egui::Color32::WHITE)
-                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0xe7, 0xe5, 0xdf)))
+                    .stroke(if editing {
+                        egui::Stroke::new(1.0, WARN)
+                    } else {
+                        egui::Stroke::new(1.0, egui::Color32::from_rgb(0xe7, 0xe5, 0xdf))
+                    })
                     .corner_radius(egui::CornerRadius::same(12))
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
@@ -878,37 +975,112 @@ impl eframe::App for App {
                             .show(ui, |ui| {
                                 let resp = ui.add(
                                     egui::TextEdit::multiline(&mut self.text)
-                                        .hint_text("把想记的东西粘贴或写在这里…（Ctrl+Enter 添加）")
+                                        .hint_text(if editing {
+                                            "正在修改这条收集，改完点「保存修改」…（Ctrl+Enter 保存）"
+                                        } else {
+                                            "把想记的东西粘贴或写在这里…（Ctrl+Enter 添加）"
+                                        })
                                         .desired_rows(4)
                                         .desired_width(f32::INFINITY),
                                 );
-                                if resp.has_focus() && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)) {
-                                    add_now = true;
+                                let ctrl_enter = resp.has_focus()
+                                    && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+                                if ctrl_enter {
+                                    if editing {
+                                        save_edit = true;
+                                    } else {
+                                        add_now = true;
+                                    }
                                 }
                             });
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("原文照存，不加标题和标签").color(MUTED).size(11.5));
+                            if editing {
+                                let hm = self
+                                    .edit_src
+                                    .as_ref()
+                                    .and_then(|(t, _)| t.get(11..16).map(|s| s.to_string()))
+                                    .unwrap_or_default();
+                                ui.label(
+                                    egui::RichText::new(format!("正在修改 {hm} 这条（没改就取消，放回原位）"))
+                                        .color(WARN)
+                                        .size(11.5),
+                                );
+                            } else {
+                                ui.label(egui::RichText::new("原文照存，不加标题和标签").color(MUTED).size(11.5));
+                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let btn = egui::Button::new(egui::RichText::new("添加").color(egui::Color32::WHITE).strong())
+                                if editing {
+                                    let del_b = egui::Button::new(egui::RichText::new("删除").color(DANGER).strong())
+                                        .fill(egui::Color32::from_rgb(0xf7, 0xec, 0xe9))
+                                        .corner_radius(egui::CornerRadius::same(8));
+                                    if ui.add(del_b).clicked() {
+                                        del_edit = true;
+                                    }
+                                    if ui.button("取消").clicked() {
+                                        cancel_edit = true;
+                                    }
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new("保存修改").color(egui::Color32::WHITE).strong(),
+                                    )
                                     .fill(ACCENT)
                                     .corner_radius(egui::CornerRadius::same(8))
                                     .min_size(egui::vec2(68.0, 30.0));
-                                if ui.add(btn).clicked() {
-                                    add_now = true;
+                                    if ui.add(btn).clicked() {
+                                        save_edit = true;
+                                    }
+                                } else {
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new("添加").color(egui::Color32::WHITE).strong(),
+                                    )
+                                    .fill(ACCENT)
+                                    .corner_radius(egui::CornerRadius::same(8))
+                                    .min_size(egui::vec2(68.0, 30.0));
+                                    if ui.add(btn).clicked() {
+                                        add_now = true;
+                                    }
+                                }
+                                // 放大编辑按钮（四角展开图标，画出来避免字体缺字形）
+                                let (ir, iresp) =
+                                    ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+                                let col = if iresp.hovered() { ACCENT_DARK } else { MUTED };
+                                let st = egui::Stroke::new(1.6, col);
+                                let r = ir.shrink(7.5);
+                                let (lt, rt, lb, rb) = (r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom());
+                                let l = 5.0;
+                                let p = ui.painter();
+                                p.line_segment([lt, lt + egui::vec2(l, 0.0)], st);
+                                p.line_segment([lt, lt + egui::vec2(0.0, l)], st);
+                                p.line_segment([rt, rt + egui::vec2(-l, 0.0)], st);
+                                p.line_segment([rt, rt + egui::vec2(0.0, l)], st);
+                                p.line_segment([lb, lb + egui::vec2(l, 0.0)], st);
+                                p.line_segment([lb, lb + egui::vec2(0.0, -l)], st);
+                                p.line_segment([rb, rb + egui::vec2(-l, 0.0)], st);
+                                p.line_segment([rb, rb + egui::vec2(0.0, -l)], st);
+                                if iresp.clone().on_hover_text("放大到独立窗口编辑").clicked() {
+                                    open_zoom = true;
                                 }
                             });
                         });
                     });
+                if open_zoom {
+                    self.zoom = true;
+                }
                 if add_now {
                     self.start_add();
+                }
+                if save_edit {
+                    self.commit_edit();
+                }
+                if del_edit {
+                    self.delete_edit();
+                }
+                if cancel_edit {
+                    self.cancel_edit();
                 }
                 ui.add_space(8.0);
 
                 // ── 列表 + 立即推送 ──
-                let mut del_idx: Option<usize> = None;
-                let mut save_idx: Option<usize> = None;
-                let mut cancel_edit = false;
-                let mut row_rects_next: Vec<(usize, egui::Rect)> = Vec::new();
+                let mut dbl_idx: Option<usize> = None;
                 // 列表卡片吃掉剩下的高度，底部留出「推送时间 + 连接状态」卡片和状态条
                 let list_h = (ui.available_height() - 268.0).max(120.0);
                 egui::Frame::group(ui.style())
@@ -942,125 +1114,57 @@ impl eframe::App for App {
                                             .color(MUTED)
                                             .size(13.0),
                                     );
+                                    ui.label(egui::RichText::new("有收集后双击任意一条，可回到上方输入框修改或删除。").color(MUTED).size(12.0));
                                 });
                                 ui.add_space(24.0);
                             }
                             let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-                            let pointer = ui.input(|i| i.pointer.hover_pos());
-                            let prev_rects = self.row_rects.clone();
                             for (idx, it) in self.items.iter().enumerate().rev() {
                                 if idx != self.items.len() - 1 {
                                     ui.separator();
                                 }
-                                if Some(idx) == self.edit_idx {
-                                    // ── 编辑态：按钮放顶部确保可见，文本框限高滚动 ──
-                                    ui.horizontal(|ui| {
-                                        ui.label(egui::RichText::new(it.ts.get(11..16).unwrap_or("")).strong().size(12.5).color(MUTED));
-                                        ui.label(egui::RichText::new("正在修改这条…").size(12.0).color(WARN));
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            let save_b = egui::Button::new(
-                                                egui::RichText::new("保存修改").color(egui::Color32::WHITE).strong(),
-                                            )
-                                            .fill(ACCENT)
-                                            .corner_radius(egui::CornerRadius::same(8));
-                                            if ui.add(save_b).clicked() {
-                                                save_idx = Some(idx);
-                                            }
-                                            if ui.button("取消").clicked() {
-                                                cancel_edit = true;
-                                            }
-                                        });
+                                // 整行可点：双击 = 把这条搬回上方输入框修改/删除
+                                let row = ui.horizontal(|ui| {
+                                    // 时间
+                                    ui.vertical(|ui| {
+                                        ui.add_space(1.0);
+                                        ui.label(egui::RichText::new(it.ts.get(11..16).unwrap_or("")).strong().size(12.5));
+                                        let day = it.ts.get(5..10).unwrap_or("");
+                                        let old = it.ts.get(0..10).map(|d| d != today).unwrap_or(false);
+                                        let color = if old { WARN } else { MUTED };
+                                        ui.label(egui::RichText::new(day).color(color).size(11.0).strong());
                                     });
-                                    egui::ScrollArea::vertical()
-                                        .max_height(72.0)
-                                        .show(ui, |ui| {
-                                            egui::TextEdit::multiline(&mut self.edit_buf)
-                                                .desired_width(ui.available_width() - 8.0)
-                                                .show(ui);
-                                        });
-                                } else {
-                                    // 按钮只在鼠标悬停本条时显示；右侧固定预留按钮区宽度，正文布局稳定不跳动
-                                    let hovered = prev_rects
-                                        .iter()
-                                        .find(|(i, _)| *i == idx)
-                                        .zip(pointer)
-                                        .map(|((_, r), p)| r.contains(p))
-                                        .unwrap_or(false);
-                                    let row = ui.horizontal(|ui| {
-                                        // 时间
-                                        ui.vertical(|ui| {
-                                            ui.add_space(1.0);
-                                            ui.label(egui::RichText::new(it.ts.get(11..16).unwrap_or("")).strong().size(12.5));
-                                            let day = it.ts.get(5..10).unwrap_or("");
-                                            let old = it.ts.get(0..10).map(|d| d != today).unwrap_or(false);
-                                            let color = if old { WARN } else { MUTED };
-                                            ui.label(egui::RichText::new(day).color(color).size(11.0).strong());
-                                        });
-                                        ui.add_space(2.0);
-                                        // 正文就是 collect 到的纯文本，不显示标题；占满除按钮区外的宽度
-                                        ui.vertical(|ui| {
-                                            ui.set_min_width(ui.available_width() - 92.0);
-                                            let preview = preview_text(&it.text, 120);
-                                            ui.label(egui::RichText::new(preview).size(13.0));
-                                        });
-                                        // 右侧固定 92px 区域：悬停时放「修改」「×」，平时留空；宽度恒定所以正文不跳动
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(92.0, 26.0),
-                                            egui::Layout::right_to_left(egui::Align::TOP),
-                                            |ui| {
-                                                ui.add_space(8.0); // 避开滚动条
-                                                if hovered {
-                                                let del_b = egui::Button::new(egui::RichText::new("×").color(WARN).strong())
-                                                    .fill(egui::Color32::TRANSPARENT)
-                                                    .stroke(egui::Stroke::NONE)
-                                                    .frame(false);
-                                                if ui.add(del_b).on_hover_text("删除这条").clicked() {
-                                                    del_idx = Some(idx);
-                                                }
-                                                let edit_b = egui::Button::new(
-                                                    egui::RichText::new("修改").color(ACCENT_DARK).size(11.5),
-                                                )
-                                                .fill(egui::Color32::from_rgb(0xe9, 0xf1, 0xee))
-                                                .corner_radius(egui::CornerRadius::same(8));
-                                                if ui.add(edit_b).on_hover_text("修改这条内容").clicked() {
-                                                    self.edit_idx = Some(idx);
-                                                    self.edit_buf = it.text.clone();
-                                                }
-                                            }
-                                            ui.add_space(84.0); // 非 hover 时把固定宽占满，保持布局稳定
-                                            },
-                                    );
+                                    ui.add_space(2.0);
+                                    // 正文就是 collect 到的纯文本，不显示标题
+                                    ui.vertical(|ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        let preview = preview_text(&it.text, 120);
+                                        ui.label(egui::RichText::new(preview).size(13.0));
                                     });
-                                    row_rects_next.push((idx, row.response.rect));
+                                });
+                                let resp = ui.interact(
+                                    row.response.rect,
+                                    egui::Id::unique(("collect_row", idx)),
+                                    egui::Sense::click(),
+                                );
+                                if resp.double_clicked() {
+                                    dbl_idx = Some(idx);
                                 }
+                                resp.on_hover_text("双击这条，回到上方输入框里修改或删除");
                             }
                         });
                     });
-                self.row_rects = std::mem::take(&mut row_rects_next);
-                if let Some(idx) = del_idx {
-                    if Some(idx) == self.edit_idx {
-                        self.edit_idx = None;
+                if let Some(idx) = dbl_idx {
+                    let grab = self
+                        .items
+                        .get(idx)
+                        .map(|it| (it.ts.clone(), it.text.clone()));
+                    if let Some((ts, txt)) = grab {
+                        let hm = ts.get(11..16).unwrap_or("").to_string();
+                        self.text = txt.clone();
+                        self.edit_src = Some((ts, txt));
+                        self.toast(format!("已调入 {hm} 的这条，改完点「保存修改」"), false);
                     }
-                    match delete_item(idx) {
-                        Ok(()) => {
-                            self.toast("已删除", false);
-                            self.items = store::read_inbox();
-                        }
-                        Err(e) => self.toast(e, true),
-                    }
-                }
-                if let Some(idx) = save_idx {
-                    match update_item(idx, &self.edit_buf.clone()) {
-                        Ok(()) => {
-                            self.edit_idx = None;
-                            self.toast("已修改", false);
-                            self.items = store::read_inbox();
-                        }
-                        Err(e) => self.toast(e, true),
-                    }
-                }
-                if cancel_edit {
-                    self.edit_idx = None;
                 }
                 ui.add_space(8.0);
 
@@ -1169,6 +1273,7 @@ impl eframe::App for App {
         });
 
         self.conn_window(&ctx);
+        self.zoom_window(&ctx);
     }
 }
 
